@@ -15,12 +15,18 @@ final class WebRTCStreamClient: NSObject, @unchecked Sendable {
         case failed
     }
 
+    private static let audioDevice = PlaybackOnlyAudioDevice()
+
     private static let factory: RTCPeerConnectionFactory = {
         RTCInitializeSSL()
         configurePlaybackAudioSession()
         let encoderFactory = RTCDefaultVideoEncoderFactory()
         let decoderFactory = RTCDefaultVideoDecoderFactory()
-        return RTCPeerConnectionFactory(encoderFactory: encoderFactory, decoderFactory: decoderFactory)
+        return RTCPeerConnectionFactory(
+            encoderFactory: encoderFactory,
+            decoderFactory: decoderFactory,
+            audioDevice: audioDevice
+        )
     }()
 
     /// Switches WebRTC's audio session from `.playAndRecord`/`.voiceChat` to `.playback`/`.default`

@@ -18,6 +18,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Playcast connects directly to your Mac mini over your local network for the lowest-latency game streaming.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Playcast does not record audio; this description is only present if the WebRTC audio subsystem queries audio permissions.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>Playcast uses motion sensors only when you turn on Wii Remote motion aiming while playing a Wii game.</string>
 	<key>UIStatusBarHidden</key>
