@@ -1,3 +1,5 @@
+import AVFoundation
+import CoreMedia
 import PlaycastCore
 import SwiftUI
 @preconcurrency import WebRTC
@@ -230,55 +232,213 @@ struct StreamView: View {
     }
 }
 
-/// `UIViewRepresentable` wrapping WebRTC's Metal-backed `RTCMTLVideoView`.
+/// `UIViewRepresentable` wrapping a zero-copy `AVSampleBufferDisplayLayer` renderer
+/// that presents decoded VideoToolbox `CVPixelBuffer` frames immediately
+/// (`kCMSampleAttachmentKey_DisplayImmediately`), bypassing `RTCMTLVideoView`'s
+/// 60 Hz polling loop and shader copy. Falls back to `RTCMTLVideoView` if a
+/// software-decoded or cropped frame ever arrives.
 struct RTCVideoSurface: UIViewRepresentable {
     let track: RTCVideoTrack?
     let fill: Bool
     let onVideoSize: @MainActor @Sendable (CGSize) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onVideoSize: onVideoSize)
+        Coordinator()
     }
 
-    func makeUIView(context: Context) -> RTCMTLVideoView {
-        let view = RTCMTLVideoView(frame: .zero)
-        view.backgroundColor = .black
-        view.videoContentMode = fill ? .scaleAspectFill : .scaleAspectFit
-        view.clipsToBounds = true
-        view.delegate = context.coordinator
+    func makeUIView(context: Context) -> LowLatencyVideoView {
+        let view = LowLatencyVideoView(onVideoSize: onVideoSize)
+        view.setFill(fill)
         return view
     }
 
-    func updateUIView(_ uiView: RTCMTLVideoView, context: Context) {
-        let desired: UIView.ContentMode = fill ? .scaleAspectFill : .scaleAspectFit
-        if uiView.videoContentMode != desired {
-            uiView.videoContentMode = desired
-        }
+    func updateUIView(_ uiView: LowLatencyVideoView, context: Context) {
+        uiView.setFill(fill)
         if context.coordinator.currentTrack !== track {
             context.coordinator.currentTrack?.remove(uiView)
             context.coordinator.currentTrack = track
-            track?.add(uiView)
+            if track == nil {
+                uiView.flush()
+            } else {
+                track?.add(uiView)
+            }
         }
     }
 
-    static func dismantleUIView(_ uiView: RTCMTLVideoView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: LowLatencyVideoView, coordinator: Coordinator) {
         coordinator.currentTrack?.remove(uiView)
         coordinator.currentTrack = nil
+        uiView.flush()
     }
 
-    final class Coordinator: NSObject, RTCVideoViewDelegate {
+    final class Coordinator {
         var currentTrack: RTCVideoTrack?
-        let onVideoSize: @MainActor @Sendable (CGSize) -> Void
+    }
+}
 
-        init(onVideoSize: @escaping @MainActor @Sendable (CGSize) -> Void) {
-            self.onVideoSize = onVideoSize
+final class LowLatencyVideoView: UIView, RTCVideoRenderer {
+    override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
+    }
+
+    private var displayLayer: AVSampleBufferDisplayLayer {
+        // swiftlint:disable:next force_cast
+        layer as! AVSampleBufferDisplayLayer
+    }
+
+    private let onVideoSize: @MainActor @Sendable (CGSize) -> Void
+    private let renderLock = NSLock()
+    nonisolated(unsafe) private var sampleRenderer: AVSampleBufferVideoRenderer?
+    nonisolated(unsafe) private var formatDescription: CMVideoFormatDescription?
+    nonisolated(unsafe) private var cachedWidth = 0
+    nonisolated(unsafe) private var cachedHeight = 0
+    nonisolated(unsafe) private var cachedPixelFormat: OSType = 0
+    nonisolated(unsafe) private var lastReportedSize: CGSize = .zero
+    nonisolated(unsafe) private var fallbackView: RTCMTLVideoView?
+    private var isFill = false
+    nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
+
+    init(onVideoSize: @escaping @MainActor @Sendable (CGSize) -> Void) {
+        self.onVideoSize = onVideoSize
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        sampleRenderer = displayLayer.sampleBufferRenderer
+
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.displayLayer.sampleBufferRenderer.status == .failed else { return }
+                self.displayLayer.sampleBufferRenderer.flush()
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+        }
+    }
+
+    func setFill(_ fill: Bool) {
+        guard isFill != fill else { return }
+        isFill = fill
+        displayLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        fallbackView?.videoContentMode = fill ? .scaleAspectFill : .scaleAspectFit
+    }
+
+    func flush() {
+        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+    }
+
+    nonisolated func setSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let changed = renderLock.withLock { () -> Bool in
+            guard lastReportedSize != size else { return false }
+            lastReportedSize = size
+            return true
+        }
+        guard changed else { return }
+        let callback = onVideoSize
+        Task { @MainActor in
+            callback(size)
+        }
+    }
+
+    nonisolated func renderFrame(_ frame: RTCVideoFrame?) {
+        guard let frame else { return }
+        guard let cvBuffer = frame.buffer as? RTCCVPixelBuffer,
+              !cvBuffer.requiresCropping(),
+              frame.rotation == ._0 else {
+            renderWithFallback(frame)
+            return
         }
 
-        nonisolated func videoView(_ videoView: any RTCVideoRenderer, didChangeVideoSize size: CGSize) {
-            let callback = onVideoSize
-            Task { @MainActor in
-                callback(size)
+        let pixelBuffer = cvBuffer.pixelBuffer
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+
+        let desc: CMVideoFormatDescription? = renderLock.withLock {
+            if let existing = formatDescription,
+               cachedWidth == width,
+               cachedHeight == height,
+               cachedPixelFormat == pixelFormat {
+                return existing
             }
+            var created: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescriptionOut: &created
+            ) == noErr, let created else {
+                return nil
+            }
+            formatDescription = created
+            cachedWidth = width
+            cachedHeight = height
+            cachedPixelFormat = pixelFormat
+            return created
+        }
+        guard let desc, let renderer = sampleRenderer else { return }
+
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: .invalid,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: desc,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        ) == noErr, let sampleBuffer else {
+            return
+        }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+
+        if renderer.status == .failed {
+            renderer.flush()
+        }
+        renderer.enqueue(sampleBuffer)
+        setSize(CGSize(width: width, height: height))
+    }
+
+    private nonisolated func renderWithFallback(_ frame: RTCVideoFrame) {
+        nonisolated(unsafe) let sendableFrame = frame
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let mtl = self.fallbackView ?? {
+                let v = RTCMTLVideoView(frame: self.bounds)
+                v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                v.backgroundColor = .black
+                v.videoContentMode = self.isFill ? .scaleAspectFill : .scaleAspectFit
+                self.addSubview(v)
+                self.renderLock.withLock { self.fallbackView = v }
+                return v
+            }()
+            mtl.renderFrame(sendableFrame)
         }
     }
 }

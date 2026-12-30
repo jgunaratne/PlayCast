@@ -12,7 +12,7 @@ import Foundation
 final class PlaybackOnlyAudioDevice: NSObject, RTCAudioDevice, @unchecked Sendable {
     private static let sampleRate: Double = 48_000
     private static let channels: Int = 2
-    private static let ioBufferDuration: TimeInterval = 0.01
+    private static let ioBufferDuration: TimeInterval = 0.005
     private static let outputBus: AudioUnitElement = 0
     private static let inputBus: AudioUnitElement = 1
 

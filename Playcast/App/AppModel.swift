@@ -194,8 +194,9 @@ final class AppModel {
     }
 
     private func wireCallbacks() {
-        controller.onPacket = { [weak self] data in
-            self?.webrtc.sendInput(data)
+        let webrtc = self.webrtc
+        controller.onPacket = { data in
+            webrtc.sendInput(data)
         }
         controller.onToggleOverlay = { [weak self] in
             guard let self else { return }

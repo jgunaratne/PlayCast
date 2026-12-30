@@ -17,8 +17,282 @@ enum ControllerNavEvent: Equatable, Sendable {
     case openMenu      // ≡
 }
 
+/// High-priority, off-main-thread input encoder and 120 Hz polling loop.
+/// `GCController.handlerQueue` points at `queue` so button/stick changes encode
+/// and hit `RTCDataChannel.sendData` immediately without a `Task { @MainActor }` hop.
+private final class InputEngine: @unchecked Sendable {
+    let queue = DispatchQueue(label: "com.gunaratne.playcast.input", qos: .userInteractive)
+
+    // All mutable fields below are accessed exclusively on `queue`.
+    var mode: PadMode = .nunchuk
+    var preferences: ControllerPreferences
+    var isGameplayActive = false
+    var isWebEmulatorActive = false
+    var isTesterVisible = false
+    var isMotionEnabled = false
+    var activeGamepad: GCExtendedGamepad?
+
+    var onPacket: (@Sendable (Data) -> Void)?
+    var onToggleOverlay: (@Sendable () -> Void)?
+    var onTesterSnapshot: (@Sendable (GamepadSnapshot) -> Void)?
+    var onWebSnapshot: (@Sendable (GamepadSnapshot) -> Void)?
+    var onNavigationSnapshot: (@Sendable (GamepadSnapshot) -> Void)?
+
+    private var timer: DispatchSourceTimer?
+    private var tickCount: UInt64 = 0
+    private var seq: UInt16 = 0
+    private var lastPollTime: CFTimeInterval = CACurrentMediaTime()
+    private var pointer: (x: Double, y: Double, visible: Bool) = (0, 0, false)
+    private var accel: Vec3 = .neutralAccel
+    private var gyro: Vec3 = .zero
+    private var touchButtons: PadButtons = []
+    private var pulsedButtons: PadButtons = []
+    private var touchLeftStick: (x: Double, y: Double) = (0, 0)
+    private var touchRightStick: (x: Double, y: Double) = (0, 0)
+    private var shortcutHeldSince: CFTimeInterval?
+    private var shortcutFired = false
+
+    init(preferences: ControllerPreferences) {
+        self.preferences = preferences
+    }
+
+    func snapshot(from pad: GCExtendedGamepad) -> GamepadSnapshot {
+        var pressed = Set<PhysicalButton>()
+        if pad.buttonA.isPressed { pressed.insert(.south) }
+        if pad.buttonB.isPressed { pressed.insert(.east) }
+        if pad.buttonX.isPressed { pressed.insert(.west) }
+        if pad.buttonY.isPressed { pressed.insert(.north) }
+        if pad.leftShoulder.isPressed { pressed.insert(.leftShoulder) }
+        if pad.rightShoulder.isPressed { pressed.insert(.rightShoulder) }
+        let threshold = preferences.triggerThreshold
+        if pad.leftTrigger.isPressed || Double(pad.leftTrigger.value) >= threshold {
+            pressed.insert(.leftTrigger)
+        }
+        if pad.rightTrigger.isPressed || Double(pad.rightTrigger.value) >= threshold {
+            pressed.insert(.rightTrigger)
+        }
+        if pad.leftThumbstickButton?.isPressed == true { pressed.insert(.leftStick) }
+        if pad.rightThumbstickButton?.isPressed == true { pressed.insert(.rightStick) }
+        if pad.buttonOptions?.isPressed == true { pressed.insert(.options) }
+        if pad.buttonMenu.isPressed { pressed.insert(.menu) }
+        if pad.dpad.up.isPressed { pressed.insert(.dpadUp) }
+        if pad.dpad.down.isPressed { pressed.insert(.dpadDown) }
+        if pad.dpad.left.isPressed { pressed.insert(.dpadLeft) }
+        if pad.dpad.right.isPressed { pressed.insert(.dpadRight) }
+
+        return GamepadSnapshot(
+            pressed: pressed,
+            leftX: Double(pad.leftThumbstick.xAxis.value),
+            leftY: Double(pad.leftThumbstick.yAxis.value),
+            rightX: Double(pad.rightThumbstick.xAxis.value),
+            rightY: Double(pad.rightThumbstick.yAxis.value),
+            leftTriggerValue: Double(pad.leftTrigger.value),
+            rightTriggerValue: Double(pad.rightTrigger.value)
+        )
+    }
+
+    /// Called directly on `queue` from `GCExtendedGamepad.valueChangedHandler`.
+    func handleGamepadChange(_ pad: GCExtendedGamepad) {
+        let snap = snapshot(from: pad)
+        if isGameplayActive {
+            checkOverlayShortcut(pressed: snap.pressed, now: CACurrentMediaTime())
+            emitPacket(using: snap)
+        } else if isWebEmulatorActive {
+            checkOverlayShortcut(pressed: snap.pressed, now: CACurrentMediaTime())
+            onWebSnapshot?(snap)
+        } else {
+            onNavigationSnapshot?(snap)
+        }
+        if isTesterVisible {
+            onTesterSnapshot?(snap)
+        }
+    }
+
+    func handleHomePressed() {
+        if (isGameplayActive || isWebEmulatorActive) && preferences.homeButtonOpensOverlay {
+            onToggleOverlay?()
+        } else if isGameplayActive {
+            pulseButton(.home, duration: 0.12)
+        }
+    }
+
+    func updateLoopState() {
+        let needed = isGameplayActive || isWebEmulatorActive
+        if needed {
+            guard timer == nil else { return }
+            lastPollTime = CACurrentMediaTime()
+            tickCount = 0
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+            // 120 Hz tight-leeway timer (~8.33 ms) for smooth stick/pointer updates & keepalive.
+            t.schedule(deadline: .now(), repeating: .nanoseconds(8_333_333), leeway: .microseconds(200))
+            t.setEventHandler { [weak self] in
+                self?.tick()
+            }
+            t.resume()
+            timer = t
+        } else {
+            timer?.cancel()
+            timer = nil
+            shortcutHeldSince = nil
+            shortcutFired = false
+        }
+    }
+
+    private func tick() {
+        tickCount &+= 1
+        let snap = activeGamepad.map(snapshot(from:)) ?? GamepadSnapshot()
+        if isGameplayActive || isWebEmulatorActive {
+            checkOverlayShortcut(pressed: snap.pressed, now: CACurrentMediaTime())
+        }
+        if isGameplayActive {
+            emitPacket(using: snap)
+        } else if isWebEmulatorActive && activeGamepad != nil && tickCount.isMultiple(of: 2) {
+            // 60 Hz is plenty for WKWebView's JS Gamepad bridge.
+            onWebSnapshot?(snap)
+        }
+    }
+
+    private func checkOverlayShortcut(pressed: Set<PhysicalButton>, now: CFTimeInterval) {
+        let shortcut = preferences.overlayShortcut
+        if shortcut.isHeld(in: pressed) {
+            if let start = shortcutHeldSince {
+                if !shortcutFired && (now - start) >= shortcut.holdDuration {
+                    shortcutFired = true
+                    onToggleOverlay?()
+                }
+            } else {
+                shortcutHeldSince = now
+                shortcutFired = false
+            }
+        } else {
+            shortcutHeldSince = nil
+            shortcutFired = false
+        }
+    }
+
+    func emitPacketIfActive() {
+        guard isGameplayActive else { return }
+        let snap = activeGamepad.map(snapshot(from:)) ?? GamepadSnapshot()
+        emitPacket(using: snap)
+    }
+
+    func emitPacket(using snap: GamepadSnapshot) {
+        let now = CACurrentMediaTime()
+        let dt = min(0.05, max(0, now - lastPollTime))
+        lastPollTime = now
+
+        let eval = preferences.evaluate(snapshot: snap, mode: mode, dt: dt, pointer: &pointer)
+        var buttons = eval.buttons.union(touchButtons).union(pulsedButtons)
+
+        var sx = eval.stickX != 0 ? eval.stickX : touchLeftStick.x
+        var sy = eval.stickY != 0 ? eval.stickY : touchLeftStick.y
+        let sLen = hypot(sx, sy)
+        if sLen > 1 { sx /= sLen; sy /= sLen }
+
+        let px: Double
+        let py: Double
+        if mode.usesDualSticks {
+            var rx = eval.rightX != 0 ? eval.rightX : touchRightStick.x
+            var ry = eval.rightY != 0 ? eval.rightY : touchRightStick.y
+            let rLen = hypot(rx, ry)
+            if rLen > 1 { rx /= rLen; ry /= rLen }
+            px = rx
+            py = ry
+        } else {
+            px = pointer.x
+            py = pointer.y
+            if pointer.visible {
+                buttons.insert(.pointer)
+            }
+        }
+
+        seq &+= 1
+        let packet = PadInput(
+            mode: mode,
+            seq: seq,
+            buttons: buttons,
+            stickX: sx,
+            stickY: sy,
+            pointerX: px,
+            pointerY: py,
+            accel: accel,
+            gyro: gyro
+        )
+        onPacket?(packet.encode())
+    }
+
+    func sendNeutral() {
+        releaseTouch()
+        seq &+= 1
+        onPacket?(PadInput.neutral(mode: mode, seq: seq).encode())
+    }
+
+    func pulseButton(_ button: PadButtons, duration: TimeInterval) {
+        pulsedButtons.insert(button)
+        emitPacketIfActive()
+        queue.asyncAfter(deadline: .now() + duration) { [weak self] in
+            self?.pulsedButtons.remove(button)
+            self?.emitPacketIfActive()
+        }
+    }
+
+    func setTouchButton(_ button: PadButtons, pressed: Bool) {
+        if pressed { touchButtons.insert(button) } else { touchButtons.remove(button) }
+        emitPacketIfActive()
+    }
+
+    func setTouchLeftStick(x: Double, y: Double) {
+        touchLeftStick = (x, y)
+        emitPacketIfActive()
+    }
+
+    func setTouchRightStick(x: Double, y: Double) {
+        touchRightStick = (x, y)
+        emitPacketIfActive()
+    }
+
+    func setTouchPointer(x: Double, y: Double, visible: Bool) {
+        guard !isMotionEnabled else { return }
+        pointer = (InputMath.clamp(x), InputMath.clamp(y), visible)
+        emitPacketIfActive()
+    }
+
+    func recenterPointer() {
+        pointer = (0, 0, true)
+        emitPacketIfActive()
+    }
+
+    func hidePointer() {
+        pointer.visible = false
+        emitPacketIfActive()
+    }
+
+    func releaseTouch() {
+        touchButtons = []
+        pulsedButtons = []
+        touchLeftStick = (0, 0)
+        touchRightStick = (0, 0)
+    }
+
+    func applyMotion(accel: Vec3, gyro: Vec3, dt: Double) {
+        self.accel = accel
+        self.gyro = gyro
+        if mode.usesPointer && dt > 0 {
+            pointer.x = InputMath.clamp(pointer.x - (gyro.z * dt) / InputMath.aimDegreesX)
+            pointer.y = InputMath.clamp(pointer.y + (gyro.x * dt) / InputMath.aimDegreesY)
+            pointer.visible = true
+        }
+    }
+
+    func resetMotion() {
+        isMotionEnabled = false
+        accel = .neutralAccel
+        gyro = .zero
+    }
+}
+
 /// Manages `GCController` (tailored for Backbone One Standard & PlayStation Edition),
-/// optional CoreMotion Wii Remote aiming, virtual touch controls, and 60 Hz + edge-triggered
+/// optional CoreMotion Wii Remote aiming, virtual touch controls, and low-latency
 /// 28-byte packet output for Playcast.
 @MainActor
 @Observable
@@ -38,26 +312,37 @@ final class BackboneControllerManager {
 
     var mode: PadMode = .nunchuk {
         didSet {
-            if oldValue != mode {
-                releaseTouch()
-                emitPacketIfActive()
+            guard oldValue != mode else { return }
+            let next = mode
+            engine.queue.async { [engine] in
+                engine.mode = next
+                engine.releaseTouch()
+                engine.emitPacketIfActive()
             }
         }
     }
 
     var preferences: ControllerPreferences {
-        didSet { savePreferences() }
+        didSet {
+            savePreferences()
+            let next = preferences
+            engine.queue.async { [engine] in
+                engine.preferences = next
+            }
+        }
     }
 
     /// True while a Playcast WebRTC game is actively receiving input (and no menu sheet is open).
     var isGameplayActive = false {
         didSet {
             guard oldValue != isGameplayActive else { return }
-            if isGameplayActive {
-                startLoop()
-            } else {
-                sendNeutral()
-                stopLoopIfIdle()
+            let active = isGameplayActive
+            engine.queue.async { [engine] in
+                engine.isGameplayActive = active
+                if !active {
+                    engine.sendNeutral()
+                }
+                engine.updateLoopState()
             }
         }
     }
@@ -66,16 +351,23 @@ final class BackboneControllerManager {
     var isWebEmulatorActive = false {
         didSet {
             guard oldValue != isWebEmulatorActive else { return }
-            if isWebEmulatorActive {
-                startLoop()
-            } else {
-                stopLoopIfIdle()
+            let active = isWebEmulatorActive
+            engine.queue.async { [engine] in
+                engine.isWebEmulatorActive = active
+                engine.updateLoopState()
             }
         }
     }
 
     /// True while the live controller tester is visible in ControlsSheet.
-    var isTesterVisible = false
+    var isTesterVisible = false {
+        didSet {
+            let visible = isTesterVisible
+            engine.queue.async { [engine] in
+                engine.isTesterVisible = visible
+            }
+        }
+    }
 
     var glyphStyle: ControllerGlyphStyle {
         preferences.glyphOverride ?? detectedGlyphStyle
@@ -83,27 +375,24 @@ final class BackboneControllerManager {
 
     // MARK: - Callbacks
 
-    @ObservationIgnored var onPacket: ((Data) -> Void)?
+    /// Invoked directly on the `.userInteractive` input queue for minimum latency.
+    @ObservationIgnored var onPacket: (@Sendable (Data) -> Void)? {
+        didSet {
+            let handler = onPacket
+            engine.queue.async { [engine] in
+                engine.onPacket = handler
+            }
+        }
+    }
     @ObservationIgnored var onWebGamepadSnapshot: ((GamepadSnapshot, Bool) -> Void)?
     @ObservationIgnored var onNavigation: ((ControllerNavEvent) -> Void)?
     @ObservationIgnored var onToggleOverlay: (() -> Void)?
 
     // MARK: - Private State
 
+    @ObservationIgnored private let engine: InputEngine
     @ObservationIgnored private var activeController: GCController?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    @ObservationIgnored private var pollTimer: Timer?
-    @ObservationIgnored private var seq: UInt16 = 0
-    @ObservationIgnored private var lastPollTime: CFTimeInterval = CACurrentMediaTime()
-    @ObservationIgnored private var pointer: (x: Double, y: Double, visible: Bool) = (0, 0, false)
-    @ObservationIgnored private var accel: Vec3 = .neutralAccel
-    @ObservationIgnored private var gyro: Vec3 = .zero
-    @ObservationIgnored private var touchButtons: PadButtons = []
-    @ObservationIgnored private var pulsedButtons: PadButtons = []
-    @ObservationIgnored private var touchLeftStick: (x: Double, y: Double) = (0, 0)
-    @ObservationIgnored private var touchRightStick: (x: Double, y: Double) = (0, 0)
-    @ObservationIgnored private var shortcutHeldSince: CFTimeInterval?
-    @ObservationIgnored private var shortcutFired = false
     @ObservationIgnored private var previousNavButtons: Set<PhysicalButton> = []
     @ObservationIgnored private var lastNavDirection: ControllerNavEvent?
     @ObservationIgnored private var lastNavRepeatTime: CFTimeInterval = 0
@@ -112,15 +401,45 @@ final class BackboneControllerManager {
     @ObservationIgnored private var lastMotionTimestamp: TimeInterval?
 
     init() {
+        let loaded: ControllerPreferences
         if let data = UserDefaults.standard.data(forKey: Self.prefsKey),
            let decoded = try? JSONDecoder().decode(ControllerPreferences.self, from: data) {
-            self.preferences = decoded
+            loaded = decoded
         } else {
-            self.preferences = ControllerPreferences()
+            loaded = ControllerPreferences()
         }
+        self.preferences = loaded
+        self.engine = InputEngine(preferences: loaded)
         self.isMotionAvailable = CMMotionManager().isDeviceMotionAvailable
+
+        wireEngine()
         observeControllers()
         refreshActiveController()
+    }
+
+    private func wireEngine() {
+        engine.onToggleOverlay = { [weak self] in
+            Task { @MainActor in
+                self?.onToggleOverlay?()
+            }
+        }
+        engine.onTesterSnapshot = { [weak self] snap in
+            Task { @MainActor in
+                self?.liveSnapshot = snap
+            }
+        }
+        engine.onWebSnapshot = { [weak self] snap in
+            Task { @MainActor in
+                self?.onWebGamepadSnapshot?(snap, true)
+            }
+        }
+        engine.onNavigationSnapshot = { [weak self] snap in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.lastInputWasController { self.lastInputWasController = true }
+                self.emitNavigationEvents(from: snap)
+            }
+        }
     }
 
     // MARK: - Controller Discovery
@@ -156,6 +475,11 @@ final class BackboneControllerManager {
             }
         }
 
+        nonisolated(unsafe) let pad = chosen?.extendedGamepad
+        engine.queue.async { [engine] in
+            engine.activeGamepad = pad
+        }
+
         if let chosen, let pad = chosen.extendedGamepad {
             let detection = ControllerPreferences.detectGlyphStyle(
                 vendorName: chosen.vendorName,
@@ -172,8 +496,6 @@ final class BackboneControllerManager {
             controllerName = nil
             liveSnapshot = GamepadSnapshot()
             previousNavButtons.removeAll()
-            shortcutHeldSince = nil
-            shortcutFired = false
             if isWebEmulatorActive {
                 onWebGamepadSnapshot?(GamepadSnapshot(), false)
             }
@@ -182,96 +504,21 @@ final class BackboneControllerManager {
 
     private func configure(controller: GCController) {
         guard let pad = controller.extendedGamepad else { return }
+        // Deliver controller callbacks directly on our .userInteractive input queue.
+        controller.handlerQueue = engine.queue
+
         // Prevent iOS system gestures from swallowing Menu/Options/Home when supported.
         pad.buttonMenu.preferredSystemGestureState = .disabled
         pad.buttonOptions?.preferredSystemGestureState = .disabled
         pad.buttonHome?.preferredSystemGestureState = .disabled
 
-        pad.buttonHome?.pressedChangedHandler = { [weak self] _, _, pressed in
+        let engine = self.engine
+        pad.buttonHome?.pressedChangedHandler = { _, _, pressed in
             guard pressed else { return }
-            Task { @MainActor in
-                guard let self else { return }
-                if (self.isGameplayActive || self.isWebEmulatorActive) && self.preferences.homeButtonOpensOverlay {
-                    self.onToggleOverlay?()
-                } else if self.isGameplayActive {
-                    self.pulseButton(.home)
-                }
-            }
+            engine.handleHomePressed()
         }
-
-        pad.valueChangedHandler = { [weak self] gamepad, _ in
-            Task { @MainActor in
-                self?.handleGamepadChange(gamepad)
-            }
-        }
-    }
-
-    private func snapshot(from pad: GCExtendedGamepad) -> GamepadSnapshot {
-        var pressed = Set<PhysicalButton>()
-        if pad.buttonA.isPressed { pressed.insert(.south) }
-        if pad.buttonB.isPressed { pressed.insert(.east) }
-        if pad.buttonX.isPressed { pressed.insert(.west) }
-        if pad.buttonY.isPressed { pressed.insert(.north) }
-        if pad.leftShoulder.isPressed { pressed.insert(.leftShoulder) }
-        if pad.rightShoulder.isPressed { pressed.insert(.rightShoulder) }
-        if pad.leftTrigger.isPressed || Double(pad.leftTrigger.value) >= preferences.triggerThreshold {
-            pressed.insert(.leftTrigger)
-        }
-        if pad.rightTrigger.isPressed || Double(pad.rightTrigger.value) >= preferences.triggerThreshold {
-            pressed.insert(.rightTrigger)
-        }
-        if pad.leftThumbstickButton?.isPressed == true { pressed.insert(.leftStick) }
-        if pad.rightThumbstickButton?.isPressed == true { pressed.insert(.rightStick) }
-        if pad.buttonOptions?.isPressed == true { pressed.insert(.options) }
-        if pad.buttonMenu.isPressed { pressed.insert(.menu) }
-        if pad.dpad.up.isPressed { pressed.insert(.dpadUp) }
-        if pad.dpad.down.isPressed { pressed.insert(.dpadDown) }
-        if pad.dpad.left.isPressed { pressed.insert(.dpadLeft) }
-        if pad.dpad.right.isPressed { pressed.insert(.dpadRight) }
-
-        return GamepadSnapshot(
-            pressed: pressed,
-            leftX: Double(pad.leftThumbstick.xAxis.value),
-            leftY: Double(pad.leftThumbstick.yAxis.value),
-            rightX: Double(pad.rightThumbstick.xAxis.value),
-            rightY: Double(pad.rightThumbstick.yAxis.value),
-            leftTriggerValue: Double(pad.leftTrigger.value),
-            rightTriggerValue: Double(pad.rightTrigger.value)
-        )
-    }
-
-    private func handleGamepadChange(_ pad: GCExtendedGamepad) {
-        let snap = snapshot(from: pad)
-        if !lastInputWasController { lastInputWasController = true }
-        if isTesterVisible { liveSnapshot = snap }
-
-        if isGameplayActive || isWebEmulatorActive {
-            checkOverlayShortcut(pressed: snap.pressed, now: CACurrentMediaTime())
-            if isGameplayActive {
-                emitPacket(using: snap)
-            } else if isWebEmulatorActive {
-                onWebGamepadSnapshot?(snap, true)
-            }
-        } else {
-            emitNavigationEvents(from: snap)
-        }
-    }
-
-    private func checkOverlayShortcut(pressed: Set<PhysicalButton>, now: CFTimeInterval) {
-        let shortcut = preferences.overlayShortcut
-        if shortcut.isHeld(in: pressed) {
-            if let start = shortcutHeldSince {
-                if !shortcutFired && (now - start) >= shortcut.holdDuration {
-                    shortcutFired = true
-                    onToggleOverlay?()
-                }
-            } else {
-                shortcutHeldSince = now
-                shortcutFired = false
-            }
-        } else {
-            shortcutHeldSince = nil
-            shortcutFired = false
+        pad.valueChangedHandler = { gamepad, _ in
+            engine.handleGamepadChange(gamepad)
         }
     }
 
@@ -329,148 +576,43 @@ final class BackboneControllerManager {
         if lastInputWasController { lastInputWasController = false }
     }
 
-    // MARK: - 60 Hz Loop & Packet Encoding
-
-    private func startLoop() {
-        guard pollTimer == nil else { return }
-        lastPollTime = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        pollTimer = timer
-    }
-
-    private func stopLoopIfIdle() {
-        guard !isGameplayActive && !isWebEmulatorActive else { return }
-        pollTimer?.invalidate()
-        pollTimer = nil
-        shortcutHeldSince = nil
-        shortcutFired = false
-    }
-
-    private func tick() {
-        let snap = activeController?.extendedGamepad.map(snapshot(from:)) ?? GamepadSnapshot()
-        if isGameplayActive || isWebEmulatorActive {
-            checkOverlayShortcut(pressed: snap.pressed, now: CACurrentMediaTime())
-        }
-        if isGameplayActive {
-            emitPacket(using: snap)
-        } else if isWebEmulatorActive && isConnected {
-            onWebGamepadSnapshot?(snap, true)
-        }
-    }
-
-    private func emitPacketIfActive() {
-        guard isGameplayActive else { return }
-        let snap = activeController?.extendedGamepad.map(snapshot(from:)) ?? GamepadSnapshot()
-        emitPacket(using: snap)
-    }
-
-    private func emitPacket(using snap: GamepadSnapshot) {
-        let now = CACurrentMediaTime()
-        let dt = min(0.05, max(0, now - lastPollTime))
-        lastPollTime = now
-
-        let eval = preferences.evaluate(snapshot: snap, mode: mode, dt: dt, pointer: &pointer)
-        var buttons = eval.buttons.union(touchButtons).union(pulsedButtons)
-
-        var sx = eval.stickX != 0 ? eval.stickX : touchLeftStick.x
-        var sy = eval.stickY != 0 ? eval.stickY : touchLeftStick.y
-        let sLen = hypot(sx, sy)
-        if sLen > 1 { sx /= sLen; sy /= sLen }
-
-        let px: Double
-        let py: Double
-        if mode.usesDualSticks {
-            var rx = eval.rightX != 0 ? eval.rightX : touchRightStick.x
-            var ry = eval.rightY != 0 ? eval.rightY : touchRightStick.y
-            let rLen = hypot(rx, ry)
-            if rLen > 1 { rx /= rLen; ry /= rLen }
-            px = rx
-            py = ry
-        } else {
-            px = pointer.x
-            py = pointer.y
-            if pointer.visible {
-                buttons.insert(.pointer)
-            }
-        }
-
-        seq &+= 1
-        let packet = PadInput(
-            mode: mode,
-            seq: seq,
-            buttons: buttons,
-            stickX: sx,
-            stickY: sy,
-            pointerX: px,
-            pointerY: py,
-            accel: accel,
-            gyro: gyro
-        )
-        onPacket?(packet.encode())
-    }
+    // MARK: - Actions & Touch
 
     func sendNeutral() {
-        releaseTouch()
-        seq &+= 1
-        onPacket?(PadInput.neutral(mode: mode, seq: seq).encode())
+        engine.queue.async { [engine] in engine.sendNeutral() }
     }
 
     /// Briefly presses a console button (e.g. Wii Home from the in-game menu).
     func pulseButton(_ button: PadButtons, duration: TimeInterval = 0.12) {
-        pulsedButtons.insert(button)
-        emitPacketIfActive()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(duration))
-            self?.pulsedButtons.remove(button)
-            self?.emitPacketIfActive()
-        }
+        engine.queue.async { [engine] in engine.pulseButton(button, duration: duration) }
     }
 
-    // MARK: - Touch & Pointer
-
     func setTouchButton(_ button: PadButtons, pressed: Bool) {
-        if pressed {
-            touchButtons.insert(button)
-        } else {
-            touchButtons.remove(button)
-        }
-        emitPacketIfActive()
+        engine.queue.async { [engine] in engine.setTouchButton(button, pressed: pressed) }
     }
 
     func setTouchLeftStick(x: Double, y: Double) {
-        touchLeftStick = (x, y)
-        emitPacketIfActive()
+        engine.queue.async { [engine] in engine.setTouchLeftStick(x: x, y: y) }
     }
 
     func setTouchRightStick(x: Double, y: Double) {
-        touchRightStick = (x, y)
-        emitPacketIfActive()
+        engine.queue.async { [engine] in engine.setTouchRightStick(x: x, y: y) }
     }
 
     func setTouchPointer(x: Double, y: Double, visible: Bool) {
-        guard !isMotionEnabled else { return }
-        pointer = (InputMath.clamp(x), InputMath.clamp(y), visible)
-        emitPacketIfActive()
+        engine.queue.async { [engine] in engine.setTouchPointer(x: x, y: y, visible: visible) }
     }
 
     func recenterPointer() {
-        pointer = (0, 0, true)
-        emitPacketIfActive()
+        engine.queue.async { [engine] in engine.recenterPointer() }
     }
 
     func hidePointer() {
-        pointer.visible = false
-        emitPacketIfActive()
+        engine.queue.async { [engine] in engine.hidePointer() }
     }
 
     func releaseTouch() {
-        touchButtons = []
-        pulsedButtons = []
-        touchLeftStick = (0, 0)
-        touchRightStick = (0, 0)
+        engine.queue.async { [engine] in engine.releaseTouch() }
     }
 
     // MARK: - CoreMotion (Wii Remote Gyro / Accel)
@@ -480,7 +622,10 @@ final class BackboneControllerManager {
         if enabled && motionManager.isDeviceMotionAvailable {
             isMotionEnabled = true
             lastMotionTimestamp = nil
-            recenterPointer()
+            engine.queue.async { [engine] in
+                engine.isMotionEnabled = true
+                engine.recenterPointer()
+            }
             motionManager.deviceMotionUpdateInterval = 1.0 / 60.0
             motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
                 guard let self, let motion else { return }
@@ -489,9 +634,10 @@ final class BackboneControllerManager {
         } else {
             isMotionEnabled = false
             motionManager.stopDeviceMotionUpdates()
-            accel = .neutralAccel
-            gyro = .zero
             lastMotionTimestamp = nil
+            engine.queue.async { [engine] in
+                engine.resetMotion()
+            }
         }
     }
 
@@ -511,7 +657,6 @@ final class BackboneControllerManager {
         let orientation = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.effectiveGeometry.interfaceOrientation
             ?? .landscapeRight
 
-        // Map phone axes to (left, front, up) and (pitchUp, rollLeft, yawLeft) for landscape Backbone hold.
         var mappedAccel: Vec3
         var mappedGyro: Vec3
         switch orientation {
@@ -530,8 +675,6 @@ final class BackboneControllerManager {
             mappedAccel = Vec3(x: mappedAccel.y, y: -mappedAccel.x, z: mappedAccel.z)
             mappedGyro = Vec3(x: mappedGyro.y, y: -mappedGyro.x, z: mappedGyro.z)
         }
-        accel = mappedAccel
-        gyro = mappedGyro
 
         let dt: Double
         if let last = lastMotionTimestamp {
@@ -541,10 +684,10 @@ final class BackboneControllerManager {
         }
         lastMotionTimestamp = motion.timestamp
 
-        if mode.usesPointer && dt > 0 {
-            pointer.x = InputMath.clamp(pointer.x - (mappedGyro.z * dt) / InputMath.aimDegreesX)
-            pointer.y = InputMath.clamp(pointer.y + (mappedGyro.x * dt) / InputMath.aimDegreesY)
-            pointer.visible = true
+        let finalAccel = mappedAccel
+        let finalGyro = mappedGyro
+        engine.queue.async { [engine] in
+            engine.applyMotion(accel: finalAccel, gyro: finalGyro, dt: dt)
         }
     }
 
