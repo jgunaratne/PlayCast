@@ -1,0 +1,6 @@
+// Shared build settings. Put personal overrides in Config/Local.xcconfig (gitignored).
+
+PLAYCAST_BUNDLE_ID = com.gunaratne.playcast
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"

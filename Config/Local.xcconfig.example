@@ -1,0 +1,3 @@
+// Copy to Config/Local.xcconfig and set your Apple Developer Team ID.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+PLAYCAST_BUNDLE_ID = com.gunaratne.playcast
